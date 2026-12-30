@@ -1,0 +1,380 @@
+import hashlib
+import os
+import re
+import sqlite3
+from datetime import datetime
+from urllib.parse import urlparse
+
+import streamlit as st
+
+# ---------------------------------------------------------------------------
+# Page Config & Minimal White-Theme Styling
+# ---------------------------------------------------------------------------
+st.set_page_config(
+    page_title="Phishing URL Risk Analyzer",
+    page_icon="🛡️",
+    layout="centered",
+)
+
+st.markdown(
+    """
+    <style>
+        .stApp { background-color: #f8fafc; color: #0f172a; }
+        .card {
+            background-color: #ffffff;
+            border: 1px solid #e2e8f0;
+            border-radius: 12px;
+            padding: 20px;
+            margin-bottom: 16px;
+        }
+        .badge-low {
+            display: inline-block; padding: 4px 12px; border-radius: 999px;
+            background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0;
+            font-size: 13px; font-weight: 600;
+        }
+        .badge-medium {
+            display: inline-block; padding: 4px 12px; border-radius: 999px;
+            background: #fffbeb; color: #b45309; border: 1px solid #fde68a;
+            font-size: 13px; font-weight: 600;
+        }
+        .badge-high {
+            display: inline-block; padding: 4px 12px; border-radius: 999px;
+            background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca;
+            font-size: 13px; font-weight: 600;
+        }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+# ---------------------------------------------------------------------------
+# Phase 3: Database Integration (SQLite)
+# ---------------------------------------------------------------------------
+DB_PATH = "phishing_analyzer.db"
+
+
+def get_conn():
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            email TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS url_analysis (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            url TEXT NOT NULL,
+            risk_score INTEGER NOT NULL,
+            risk_level TEXT NOT NULL,
+            findings TEXT NOT NULL,
+            recommendation TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+
+init_db()
+
+# ---------------------------------------------------------------------------
+# Phase 4: Secure Authentication Helpers
+# ---------------------------------------------------------------------------
+def hash_password(password: str, salt: bytes = None) -> str:
+    if salt is None:
+        salt = os.urandom(16)
+    pwd_hash = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100_000)
+    return f"{salt.hex()}:{pwd_hash.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        salt_hex, _ = stored_hash.split(":")
+        return hash_password(password, bytes.fromhex(salt_hex)) == stored_hash
+    except ValueError:
+        return False
+
+
+def register_user(email: str, password: str):
+    email = email.strip().lower()
+    if not email or "@" not in email:
+        return False, "Please enter a valid email address."
+    if len(password) < 6:
+        return False, "Password must be at least 6 characters."
+
+    conn = get_conn()
+    try:
+        conn.execute(
+            "INSERT INTO users (email, password_hash, created_at) VALUES (?, ?, ?)",
+            (email, hash_password(password), datetime.utcnow().isoformat()),
+        )
+        conn.commit()
+        return True, "Account created! You can now sign in."
+    except sqlite3.IntegrityError:
+        return False, "An account with this email already exists."
+    finally:
+        conn.close()
+
+
+def authenticate_user(email: str, password: str):
+    email = email.strip().lower()
+    conn = get_conn()
+    user = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+    conn.close()
+    if user and verify_password(password, user["password_hash"]):
+        return {"id": user["id"], "email": user["email"]}
+    return None
+
+
+def save_analysis(user_id: int, result: dict):
+    conn = get_conn()
+    conn.execute(
+        """
+        INSERT INTO url_analysis (user_id, url, risk_score, risk_level, findings, recommendation, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            user_id,
+            result["url"],
+            result["risk_score"],
+            result["risk_level"],
+            " | ".join(result["findings"]),
+            result["recommendation"],
+            datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC"),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_user_history(user_id: int):
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT * FROM url_analysis WHERE user_id = ? ORDER BY id DESC",
+        (user_id,),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: URL Validation & Risk Analysis Engine
+# ---------------------------------------------------------------------------
+SUSPICIOUS_KEYWORDS = [
+    "login", "verify", "update", "secure", "account", "banking",
+    "signin", "confirm", "password", "wallet", "suspend", "urgent", "free",
+]
+
+SUSPICIOUS_TLDS = (".xyz", ".top", ".club", ".work", ".zip", ".mov", ".tk", ".ml", ".ga", ".cf")
+
+
+def is_valid_url(raw_url: str) -> bool:
+    candidate = raw_url.strip()
+    if not candidate:
+        return False
+    normalized = candidate if candidate.startswith(("http://", "https://")) else f"http://{candidate}"
+    try:
+        parsed = urlparse(normalized)
+        return parsed.scheme in ("http", "https") and "." in parsed.netloc
+    except Exception:
+        return False
+
+
+def analyze_url(raw_url: str) -> dict:
+    candidate = raw_url.strip()
+    normalized = candidate if candidate.startswith(("http://", "https://")) else f"http://{candidate}"
+    parsed = urlparse(normalized)
+    hostname = parsed.hostname.lower() if parsed.hostname else ""
+    full_url = normalized.lower()
+
+    score = 0
+    findings = []
+
+    # 1. Missing HTTPS
+    if parsed.scheme != "https":
+        score += 20
+        findings.append("Missing HTTPS encryption (insecure HTTP protocol).")
+
+    # 2. Raw IP address
+    if re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", hostname):
+        score += 35
+        findings.append("Uses a raw IP address instead of a registered domain name.")
+
+    # 3. Unusually long URL
+    if len(normalized) > 75:
+        score += 15
+        findings.append(f"Unusually long URL ({len(normalized)} characters).")
+
+    # 4. '@' symbol trick
+    if "@" in normalized:
+        score += 30
+        findings.append("Contains '@' symbol, often used to obscure the true destination.")
+
+    # 5. Excessive subdomains
+    subdomain_count = hostname.count(".") - 1
+    if subdomain_count >= 3:
+        score += 20
+        findings.append(f"Excessive subdomains detected ({subdomain_count} levels).")
+
+    # 6. Multiple hyphens
+    if hostname.count("-") >= 3:
+        score += 15
+        findings.append("Multiple hyphens in domain name (common in typosquatting).")
+
+    # 7. Suspicious TLD
+    if hostname.endswith(SUSPICIOUS_TLDS):
+        score += 20
+        findings.append("Uses a top-level domain (TLD) frequently associated with phishing.")
+
+    # 8. Phishing keywords
+    matched = [kw for kw in SUSPICIOUS_KEYWORDS if kw in full_url]
+    if matched:
+        score += min(len(matched) * 10, 25)
+        findings.append(f"Contains sensitive keywords: {', '.join(matched[:4])}.")
+
+    score = min(score, 100)
+
+    if score >= 60:
+        risk_level = "High"
+        recommendation = "Do NOT open or enter credentials on this site. It shows multiple high-risk phishing indicators."
+    elif score >= 30:
+        risk_level = "Medium"
+        recommendation = "Proceed with caution. Verify the domain spelling and confirm the link came from a trusted source."
+    else:
+        risk_level = "Low"
+        recommendation = "This URL appears relatively safe based on structural checks. Still verify the sender before sharing sensitive data."
+
+    if not findings:
+        findings.append("No common suspicious URL patterns detected.")
+
+    return {
+        "url": normalized,
+        "risk_score": score,
+        "risk_level": risk_level,
+        "findings": findings,
+        "recommendation": recommendation,
+    }
+
+
+# ---------------------------------------------------------------------------
+# UI Helpers
+# ---------------------------------------------------------------------------
+def render_auth_page():
+    st.markdown("## 🛡️ Phishing URL Risk Analyzer")
+    st.caption("Sign in or create an account to analyze URLs and keep a private scan history.")
+
+    tab_login, tab_register = st.tabs(["Sign In", "Register"])
+
+    with tab_login:
+        with st.form("login_form"):
+            email = st.text_input("Email", placeholder="you@example.com")
+            password = st.text_input("Password", type="password", placeholder="••••••••")
+            submitted = st.form_submit_button("Sign In", use_container_width=True)
+            if submitted:
+                user = authenticate_user(email, password)
+                if user:
+                    st.session_state["user"] = user
+                    st.rerun()
+                else:
+                    st.error("Invalid email or password.")
+
+    with tab_register:
+        with st.form("register_form"):
+            new_email = st.text_input("Email", placeholder="you@example.com", key="reg_email")
+            new_password = st.text_input("Password (min 6 chars)", type="password", placeholder="••••••••", key="reg_pwd")
+            reg_submitted = st.form_submit_button("Create Account", use_container_width=True)
+            if reg_submitted:
+                ok, msg = register_user(new_email, new_password)
+                if ok:
+                    st.success(msg)
+                else:
+                    st.error(msg)
+
+
+def render_dashboard():
+    user = st.session_state["user"]
+
+    # Header bar
+    col_title, col_user, col_logout = st.columns([5, 3, 2])
+    with col_title:
+        st.markdown("### 🛡️ Phishing URL Risk Analyzer")
+    with col_user:
+        st.markdown(f"<div style='padding-top:10px; text-align:right; font-size:13px; color:#64748b;'>{user['email']}</div>", unsafe_allow_html=True)
+    with col_logout:
+        if st.button("Logout", use_container_width=True):
+            st.session_state.pop("user", None)
+            st.session_state.pop("latest_result", None)
+            st.rerun()
+
+    st.divider()
+
+    # URL Analyzer Input
+    with st.form("analyze_form"):
+        url_input = st.text_input("Enter URL to Analyze", placeholder="https://example.com/login")
+        analyze_btn = st.form_submit_button("Analyze URL", use_container_width=True)
+
+    if analyze_btn:
+        if not is_valid_url(url_input):
+            st.error("Please enter a valid URL (e.g., https://example.com).")
+        else:
+            result = analyze_url(url_input)
+            save_analysis(user["id"], result)
+            st.session_state["latest_result"] = result
+
+    # Display Latest Result
+    if "latest_result" in st.session_state:
+        res = st.session_state["latest_result"]
+        badge_class = f"badge-{res['risk_level'].lower()}"
+
+        st.markdown("#### Analysis Result")
+        c1, c2 = st.columns([3, 1])
+        with c1:
+            st.markdown(f"**URL:** `{res['url']}`")
+            st.progress(res["risk_score"] / 100)
+        with c2:
+            st.metric("Risk Score", f"{res['risk_score']}/100")
+            st.markdown(f"<span class='{badge_class}'>{res['risk_level']} Risk</span>", unsafe_allow_html=True)
+
+        st.markdown("**Findings:**")
+        for f in res["findings"]:
+            st.write(f"- {f}")
+
+        st.info(f"**Recommendation:** {res['recommendation']}")
+
+    st.divider()
+
+    # Analysis History
+    st.markdown("#### Analysis History")
+    history = get_user_history(user["id"])
+    if not history:
+        st.caption("No scans yet. Analyze a URL above to see your history here.")
+    else:
+        for item in history:
+            with st.expander(f"[{item['risk_level']} | {item['risk_score']}/100]  {item['url']}  —  {item['created_at']}"):
+                st.write(f"**Findings:** {item['findings']}")
+                st.write(f"**Recommendation:** {item['recommendation']}")
+
+
+# ---------------------------------------------------------------------------
+# Entry Point (Protected Route)
+# ---------------------------------------------------------------------------
+if "user" not in st.session_state:
+    render_auth_page()
+else:
+    render_dashboard()
